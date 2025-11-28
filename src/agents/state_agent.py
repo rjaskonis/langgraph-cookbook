@@ -18,6 +18,8 @@ class StateContext(TypedDict):
     state: Optional[dict[str, Any]]
     state_type: Optional[type]
     custom_prompt: Optional[str]
+    system_response: Optional[str]
+    user_last_message: Optional[str]
 
 
 def _get_parent_annotations(state_type: type) -> set[str]:
@@ -224,6 +226,8 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     custom_prompt = _get_context_value(context, "custom_prompt")
     current_state = _get_context_value(context, "state")
     state_type = _get_context_value(context, "state_type") or getattr(request.runtime, "state_schema", None)
+    previous_system_response = _get_context_value(context, "system_response")
+    user_last_message = _get_context_value(context, "user_last_message")
     
     excluded_fields, field_descriptions = (
         _get_field_metadata(state_type) if state_type else (set(), {})
@@ -235,15 +239,33 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     if custom_prompt:
         prompt_parts.append(custom_prompt)
     
+    # Add conversation history context if available
+    # This provides natural conversation flow awareness
+    if previous_system_response or user_last_message:
+        conversation_context = []
+        if user_last_message:
+            conversation_context.append(f"User's last message: \"{user_last_message}\"")
+        if previous_system_response:
+            conversation_context.append(f"Your previous response: \"{previous_system_response}\"")
+        
+        if conversation_context:
+            prompt_parts.append(
+                f"\n\nConversation context:\n" + "\n".join(conversation_context) + 
+                "\n\nUse this conversation history to understand what has already been discussed. "
+                "Do not repeat actions, greetings, or information you have already provided. "
+                "Continue the conversation naturally based on the flow and context."
+            )
+    
     # Add state context information (already validated and filtered)
     if current_state:
-        metadata_fields = {"state_type", "messages"}
+        metadata_fields = {"state_type", "messages", "system_response"}
         filtered_state = {
             k: v for k, v in current_state.items() 
             if k not in excluded_fields and k not in metadata_fields
         }
-        state_json = json.dumps(_make_json_serializable(filtered_state), indent=2, ensure_ascii=False)
-        prompt_parts.append(f"\n\nCurrent state context:\n{state_json}")
+        if filtered_state:  # Only add if there are fields to show
+            state_json = json.dumps(_make_json_serializable(filtered_state), indent=2, ensure_ascii=False)
+            prompt_parts.append(f"\n\nCurrent state context:\n{state_json}")
     
     if field_descriptions:
         descriptions_text = "\n".join(f"  - {name}: {desc}" for name, desc in field_descriptions.items())
@@ -402,6 +424,11 @@ class StatefulAgent(Generic[T]):
         """
         context_state = context_state or {}
         
+        # Extract conversation history fields that are not part of the state schema
+        # These help the agent understand conversation flow
+        previous_system_response = context_state.get("system_response")
+        user_last_message = context_state.get("user_last_message")
+        
         # Validate and filter context_state to remove invalid values (e.g., invalid Literal values)
         excluded_fields, _ = _get_field_metadata(self._state_type) if self._state_type else (set(), {})
         validated_state = _validate_and_filter_context_state(
@@ -414,6 +441,8 @@ class StatefulAgent(Generic[T]):
             "state": validated_state,
             "state_type": self._state_type,
             "custom_prompt": self._custom_prompt,
+            "system_response": previous_system_response,
+            "user_last_message": user_last_message,
         }
         
         state: T = {

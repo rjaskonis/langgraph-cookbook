@@ -15,5 +15,5 @@ class GeneralAgentState(AgentState):
 agent = StatefulAgent[GeneralAgentState](
     system_prompt="You are a helpful assistant named Sophia. Respond in pt-br. Do not ask questions unless it's absolutely necessary to understand something. Present yourself and ask the user's name if not provided",
     # tools=[my_tool1, my_tool2],
-    checkpointer=InMemorySaver()
+    # checkpointer=InMemorySaver()
 )
