@@ -1,0 +1,12 @@
+{
+  "$schema": "https://langgra.ph/schema.json",
+  "dependencies": ["."],
+  "graphs": {
+    "agent": "agent_sample:agent",
+    "agent2": "task_workflow:app"
+  },
+  "agents": {
+    "agent": "agent_sample:agent",
+    "agent2": "task_workflow:app"
+  }
+}
