@@ -1,12 +1,13 @@
 import json
 from dotenv import load_dotenv
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic.fields import FieldInfo
 from langchain.agents import create_agent, AgentState
 from langchain.agents.middleware import dynamic_prompt, ModelRequest
 from langchain.agents.structured_output import ToolStrategy
 from langgraph.graph.state import CompiledStateGraph
-from typing import Any, TypeVar, Generic, Optional, TypedDict, get_args, get_origin, Annotated
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from typing import Any, TypeVar, Generic, Optional, TypedDict, get_args, get_origin, Annotated, Sequence, Literal
 
 T = TypeVar('T', bound=AgentState)
 
@@ -16,6 +17,7 @@ class StateContext(TypedDict):
     """Context schema for passing state to the agent."""
     state: Optional[dict[str, Any]]
     state_type: Optional[type]
+    custom_prompt: Optional[str]
 
 
 def _get_parent_annotations(state_type: type) -> set[str]:
@@ -99,6 +101,86 @@ def _get_context_value(context: Any, key: str) -> Any:
     return None
 
 
+def _extract_literal_values(annotation: Any) -> set[Any] | None:
+    """
+    Extract allowed values from a Literal type annotation.
+    
+    Returns:
+        Set of allowed values if annotation is a Literal, None otherwise.
+    """
+    origin = get_origin(annotation)
+    
+    # Handle Annotated types
+    if origin is Annotated:
+        args = get_args(annotation)
+        if args:
+            annotation = args[0]
+            origin = get_origin(annotation)
+    
+    # Check if it's a Literal
+    if origin is Literal:
+        args = get_args(annotation)
+        return set(args)
+    
+    return None
+
+
+def _validate_and_filter_context_state(
+    context_state: dict[str, Any],
+    state_type: type,
+    excluded_fields: set[str]
+) -> dict[str, Any]:
+    """
+    Validate and filter context_state against state schema, removing invalid values.
+    
+    Specifically filters out values that don't match Literal constraints.
+    
+    Args:
+        context_state: The context state dictionary to validate
+        state_type: The state type schema
+        excluded_fields: Fields to exclude from validation
+    
+    Returns:
+        Filtered context_state with only valid values
+    """
+    if not context_state or not hasattr(state_type, '__annotations__'):
+        return context_state or {}
+    
+    parent_annotations = _get_parent_annotations(state_type)
+    annotations = getattr(state_type, '__annotations__', {})
+    filtered_state = {}
+    
+    for field_name, field_value in context_state.items():
+        # Skip excluded fields and metadata
+        if field_name in excluded_fields or field_name in {"state_type", "messages"}:
+            continue
+        
+        # Skip if field not in schema
+        if field_name not in annotations:
+            continue
+        
+        # Skip inherited fields
+        if field_name in parent_annotations:
+            continue
+        
+        # Get field annotation
+        field_annotation = annotations[field_name]
+        
+        # Check if it's a Literal type
+        literal_values = _extract_literal_values(field_annotation)
+        
+        if literal_values is not None:
+            # Validate against Literal values
+            if field_value in literal_values:
+                filtered_state[field_name] = field_value
+            # If invalid, skip it (don't include in filtered_state)
+        else:
+            # For non-Literal types, include the value as-is
+            filtered_state[field_name] = field_value
+    
+    return filtered_state
+
+
 @dynamic_prompt
 def state_based_prompt(request: ModelRequest) -> str:
     """Generate system prompt dynamically based on the state provided in context."""
@@ -133,6 +215,218 @@ def state_based_prompt(request: ModelRequest) -> str:
         prompt_parts.append(f"\n\nField descriptions (match exactly):\n{descriptions_text}")
     
     return "\n".join(prompt_parts)
+
+
+@dynamic_prompt
+def stateful_agent_prompt(request: ModelRequest) -> str:
+    """Generate system prompt dynamically for StatefulAgent, combining custom prompt with state context."""
+    context = request.runtime.context
+    custom_prompt = _get_context_value(context, "custom_prompt")
+    current_state = _get_context_value(context, "state")
+    state_type = _get_context_value(context, "state_type") or getattr(request.runtime, "state_schema", None)
+    
+    excluded_fields, field_descriptions = (
+        _get_field_metadata(state_type) if state_type else (set(), {})
+    )
+    
+    prompt_parts = []
+    
+    # Add custom prompt if provided
+    if custom_prompt:
+        prompt_parts.append(custom_prompt)
+    
+    # Add state context information (already validated and filtered)
+    if current_state:
+        metadata_fields = {"state_type", "messages"}
+        filtered_state = {
+            k: v for k, v in current_state.items() 
+            if k not in excluded_fields and k not in metadata_fields
+        }
+        state_json = json.dumps(_make_json_serializable(filtered_state), indent=2, ensure_ascii=False)
+        prompt_parts.append(f"\n\nCurrent state context:\n{state_json}")
+    
+    if field_descriptions:
+        descriptions_text = "\n".join(f"  - {name}: {desc}" for name, desc in field_descriptions.items())
+        prompt_parts.append(f"\n\nAvailable state fields:\n{descriptions_text}")
+    
+    # Add instruction to use state context and generate response
+    prompt_parts.append(
+        "\n\nUse the current state as context to understand the situation and generate appropriate responses. "
+        "Extract and update state fields from the user's message. "
+        "You can use tools if needed. Always provide a system_response field with your response to the user."
+    )
+
+    print(f"prompt_parts: {prompt_parts}\n\n")
+    
+    return "\n".join(prompt_parts)
+
+
+class StatefulAgent(Generic[T]):
+    """
+    Agent that uses state as context to generate responses, use tools, and maintain memory.
+    
+    Unlike StateHandlerAgent which focuses on extracting state from messages, StatefulAgent
+    uses the state as context to generate conversational responses and perform actions.
+    """
+    
+    agent: CompiledStateGraph
+    response_format_type: BaseModel
+    _state_type: type[T] | None = None
+    
+    def __class_getitem__(cls, item):
+        """Create a subclass that stores the type parameter."""
+        class _StatefulAgent(cls):
+            _state_type = item
+        
+        _StatefulAgent.__name__ = f"{cls.__name__}[{item.__name__}]"
+        return _StatefulAgent
+    
+    def __init__(
+        self,
+        model: str = "openai:gpt-4.1-mini",
+        response_format_type: BaseModel | None = None,
+        system_prompt: str | None = None,
+        tools: Sequence[Any] | None = None,
+        checkpointer: BaseCheckpointSaver | None = None,
+    ):
+        """
+        Initialize StatefulAgent.
+        
+        Args:
+            model: The model identifier to use (default: "openai:gpt-4.1-mini")
+            response_format_type: Custom response format model. If None, creates default with system_response
+            system_prompt: Custom system prompt that will be mixed with state context prompt
+            tools: List of tools the agent can use
+            checkpointer: Checkpoint saver for memory/persistence (e.g., InMemorySaver)
+        """
+        StateType = self.__class__._state_type
+        
+        if StateType is None:
+            raise TypeError(
+                "StatefulAgent must be instantiated with a type parameter, "
+                "e.g., StatefulAgent[State]()"
+            )
+        
+        self._state_type = StateType
+        self._custom_prompt = system_prompt
+        
+        # Create response model with system_response by default
+        ResponseModel = response_format_type or self._create_response_model_with_system_response(StateType)
+        
+        # Build middleware list
+        middleware = [stateful_agent_prompt]
+        
+        # Create agent with all options
+        agent_kwargs = {
+            "model": model,
+            "state_schema": StateType,
+            "context_schema": StateContext,
+            "response_format": ToolStrategy(ResponseModel),
+            "middleware": middleware,
+        }
+        
+        if tools:
+            agent_kwargs["tools"] = tools
+        
+        if checkpointer:
+            agent_kwargs["checkpointer"] = checkpointer
+        
+        self.agent = create_agent(**agent_kwargs)
+    
+    @staticmethod
+    def _create_response_model_with_system_response(StateType: type) -> type[BaseModel]:
+        """
+        Create a BaseModel from AgentState subclass, including all state fields plus system_response.
+        
+        The system_response field holds the agent's response to the user's input.
+        """
+        if not hasattr(StateType, '__annotations__'):
+            # If no annotations, create model with just system_response
+            namespace = {
+                '__annotations__': {
+                    'system_response': str
+                },
+                'system_response': Field(description="The agent's response to the user's input")
+            }
+            return type(f"{StateType.__name__}Response", (BaseModel,), namespace)
+        
+        excluded_fields, _ = _get_field_metadata(StateType)
+        parent_annotations = _get_parent_annotations(StateType)
+        annotations = getattr(StateType, '__annotations__', {})
+        class_dict = getattr(StateType, '__dict__', {})
+        
+        response_annotations = {}
+        field_defaults = {}
+        
+        # Include all state fields (except messages and excluded ones)
+        for name, ann in annotations.items():
+            if name == 'messages' or name in excluded_fields or name in parent_annotations:
+                continue
+            
+            # Skip TypedDict-specific qualifiers
+            try:
+                if 'NotRequired' in str(ann) or 'Required' in str(ann):
+                    continue
+            except Exception:
+                pass
+            
+            response_annotations[name] = ann
+            if name in class_dict:
+                field_defaults[name] = class_dict[name]
+        
+        # Always add system_response field
+        response_annotations['system_response'] = str
+        field_defaults['system_response'] = Field(description="The agent's response to the user's input")
+        
+        namespace = {'__annotations__': response_annotations, **field_defaults}
+        return type(f"{StateType.__name__}Response", (BaseModel,), namespace)
+    
+    def invoke(
+        self,
+        input_message: str,
+        role: str = "user",
+        context_state: dict[str, Any] | None = None,
+        thread_id: str | None = None,
+    ) -> T:
+        """
+        Invoke the agent with an input message and optional context state.
+        
+        Args:
+            input_message: The message content to process
+            role: The role of the message sender (default: "user")
+            context_state: Optional context state containing existing state values
+            thread_id: Optional thread ID for memory/checkpointing
+        
+        Returns:
+            The updated agent state with structured response including system_response
+        """
+        context_state = context_state or {}
+        
+        # Validate and filter context_state to remove invalid values (e.g., invalid Literal values)
+        excluded_fields, _ = _get_field_metadata(self._state_type) if self._state_type else (set(), {})
+        validated_state = _validate_and_filter_context_state(
+            context_state,
+            self._state_type,
+            excluded_fields
+        )
+        
+        context = {
+            "state": validated_state,
+            "state_type": self._state_type,
+            "custom_prompt": self._custom_prompt,
+        }
+        
+        state: T = {
+            "messages": [{"role": role, "content": input_message}]
+        }
+        
+        # Add thread_id if checkpointer is used
+        if thread_id:
+            config = {"configurable": {"thread_id": thread_id}}
+            return self.agent.invoke(state, context=context, config=config)
+        else:
+            return self.agent.invoke(state, context=context)
+
 
 class StateHandlerAgent(Generic[T]):
     """Agent that handles state extraction and updates based on user messages."""

@@ -5,15 +5,21 @@ def main():
     print("| Langgraph AI Chat |")
     print("="*21)
 
+    state = {}
+
     while True:
         user_message = input("(You) >>> ")
 
         if user_message in ["quit", "exit"]:
             break
 
-        result = agent.invoke({ "messages": [{"role": "user", "content": user_message}] }, {"configurable": {"thread_id": "1"}})
+        result = agent.invoke(user_message, context_state=state, thread_id="1")
 
-        print(f"(AI)  >>> {result["messages"][-1].content}")
+        state = result['structured_response'].model_dump()
+
+        print(f"\n\nstate: {state}\n")
+
+        print(f"(AI)  >>> {result['structured_response'].system_response}")
 
 if __name__ == "__main__":
     main()
