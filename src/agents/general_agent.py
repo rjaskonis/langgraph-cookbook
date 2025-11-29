@@ -3,7 +3,7 @@ from agents.state_agent import StatefulAgent
 from langchain.agents import AgentState
 from typing import Annotated, Literal
 from pydantic import Field
-from langgraph.checkpoint.memory import InMemorySaver
+from checkpointers import JsonCheckpointer
 
 load_dotenv(override=True)
 
@@ -15,5 +15,5 @@ class GeneralAgentState(AgentState):
 agent = StatefulAgent[GeneralAgentState](
     system_prompt="You are a helpful assistant named Sophia. Respond in pt-br. Do not ask questions unless it's absolutely necessary to understand something. Present yourself and ask the user's name if not provided",
     # tools=[my_tool1, my_tool2],
-    # checkpointer=InMemorySaver()
+    # checkpointer=JsonCheckpointer(checkpoint_dir="./.checkpoints")
 )
