@@ -13,7 +13,8 @@ def main():
 
         result = workflow.invoke({ "user_message": user_message }, config={"configurable": {"thread_id": "1"}})
 
-        print(f"(AI)  >>> {result['response']}")
+        # print("result", result)
+        print(f"(AI)  >>> {result['system_response']}")
 
 if __name__ == "__main__":
     main()

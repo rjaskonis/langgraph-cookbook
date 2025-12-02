@@ -14,22 +14,27 @@ T = TypeVar('T', bound=AgentState)
 
 load_dotenv(override=True)
 
-class StateContext(TypedDict):
-    """Context schema for passing state to the agent."""
-    state: Optional[dict[str, Any]]
-    state_type: Optional[type]
-    custom_prompt: Optional[str]
-    system_response: Optional[str]
-    user_last_message: Optional[str]
-
-
-def _get_parent_annotations(state_type: type) -> set[str]:
-    """Get field names from parent classes to exclude inherited fields."""
-    parent_annotations = set()
-    for base in state_type.__mro__[1:-1]:
-        if hasattr(base, '__annotations__'):
-            parent_annotations.update(base.__annotations__.keys())
-    return parent_annotations
+class ContextSchema(TypedDict):
+    """
+    Context schema for passing data to dynamic prompt functions.
+    
+    This schema is used by the @dynamic_prompt middleware functions (state_based_prompt
+    and stateful_agent_prompt) to dynamically generate system prompts based on:
+    - Current state values (state)
+    - State type schema (state_type) for field descriptions and validation
+    - Custom prompts (custom_prompt) to override or extend base prompts
+    - Conversation history (system_response, user_last_message) for context awareness
+    - Configuration flags (summarize_history) for special behaviors
+    
+    The context is passed to create_agent via the context_schema parameter and is
+    accessible in dynamic prompt functions through request.runtime.context.
+    """
+    state: Optional[dict[str, Any]]  # Current state values to include in prompt
+    state_type: Optional[type]  # State type schema for field metadata extraction
+    custom_prompt: Optional[str]  # Custom system prompt to prepend to dynamic prompt
+    system_response: Optional[str]  # Previous system response for conversation context
+    user_last_message: Optional[str]  # Last user message for conversation flow
+    summarize_history: Optional[bool]  # Flag to enable chat history summarization
 
 
 def _get_field_metadata(state_type: type) -> tuple[set[str], dict[str, str]]:
@@ -45,13 +50,12 @@ def _get_field_metadata(state_type: type) -> tuple[set[str], dict[str, str]]:
     if not hasattr(state_type, '__annotations__'):
         return excluded_fields, field_descriptions
     
-    parent_annotations = _get_parent_annotations(state_type)
     annotations = getattr(state_type, '__annotations__', {})
     class_dict = getattr(state_type, '__dict__', {})
     
     for name, ann in annotations.items():
-        # Skip inherited fields and 'messages'
-        if name in parent_annotations or name == 'messages':
+        # Skip 'messages' field (from AgentState base class)
+        if name == 'messages':
             continue
         
         # Check annotation for FieldInfo metadata
@@ -95,13 +99,6 @@ def _make_json_serializable(obj: Any) -> Any:
         return {k: _make_json_serializable(v) for k, v in obj.__dict__.items() if not k.startswith('_')}
     return str(obj)
 
-def _get_context_value(context: Any, key: str) -> Any:
-    """Extract value from context, handling both dict and object attributes."""
-    if hasattr(context, key):
-        return getattr(context, key)
-    if isinstance(context, dict):
-        return context.get(key)
-    return None
 
 
 def _extract_literal_values(annotation: Any) -> set[Any] | None:
@@ -149,7 +146,6 @@ def _validate_and_filter_context_state(
     if not context_state or not hasattr(state_type, '__annotations__'):
         return context_state or {}
     
-    parent_annotations = _get_parent_annotations(state_type)
     annotations = getattr(state_type, '__annotations__', {})
     filtered_state = {}
     
@@ -160,10 +156,6 @@ def _validate_and_filter_context_state(
         
         # Skip if field not in schema
         if field_name not in annotations:
-            continue
-        
-        # Skip inherited fields
-        if field_name in parent_annotations:
             continue
         
         # Get field annotation
@@ -186,7 +178,14 @@ def _validate_and_filter_context_state(
 
 @dynamic_prompt
 def state_based_prompt(request: ModelRequest) -> str:
-    """Generate system prompt dynamically based on the state provided in context."""
+    """
+    Generate system prompt dynamically based on the state provided in context.
+    
+    Uses ContextSchema from request.runtime.context to build a prompt that includes:
+    - Current state values as JSON
+    - Field descriptions from the state schema
+    - Instructions for extracting information from user messages
+    """
     base_system_prompt = (
         "Extract information from the user's message to fill missing fields. "
         "CRITICAL: Field descriptions are exact specifications - if a field says 'the user's X' or 'user X', "
@@ -194,9 +193,10 @@ def state_based_prompt(request: ModelRequest) -> str:
         "If the exact information specified in the description isn't in the message, leave the field empty."
     )
     
-    context = request.runtime.context
-    current_state = _get_context_value(context, "state")
-    state_type = _get_context_value(context, "state_type") or getattr(request.runtime, "state_schema", None)
+    # Access ContextSchema from runtime context (passed via create_agent's context_schema)
+    context: ContextSchema = request.runtime.context
+    current_state = context.get("state")
+    state_type = context.get("state_type") or getattr(request.runtime, "state_schema", None)
     
     excluded_fields, field_descriptions = (
         _get_field_metadata(state_type) if state_type else (set(), {})
@@ -222,13 +222,25 @@ def state_based_prompt(request: ModelRequest) -> str:
 
 @dynamic_prompt
 def stateful_agent_prompt(request: ModelRequest) -> str:
-    """Generate system prompt dynamically for StatefulAgent, combining custom prompt with state context."""
-    context = request.runtime.context
-    custom_prompt = _get_context_value(context, "custom_prompt")
-    current_state = _get_context_value(context, "state")
-    state_type = _get_context_value(context, "state_type") or getattr(request.runtime, "state_schema", None)
-    previous_system_response = _get_context_value(context, "system_response")
-    user_last_message = _get_context_value(context, "user_last_message")
+    """
+    Generate system prompt dynamically for StatefulAgent, combining custom prompt with state context.
+    
+    Uses ContextSchema from request.runtime.context to build a comprehensive prompt that includes:
+    - Custom system prompt (if provided)
+    - Conversation history context (previous responses and user messages)
+    - Current state values as JSON
+    - Field descriptions from the state schema
+    - Instructions for using state context and generating responses
+    - Summarization instructions (if enabled)
+    """
+    # Access ContextSchema from runtime context (passed via create_agent's context_schema)
+    context: ContextSchema = request.runtime.context
+    custom_prompt = context.get("custom_prompt")
+    current_state = context.get("state")
+    state_type = context.get("state_type") or getattr(request.runtime, "state_schema", None)
+    previous_system_response = context.get("system_response")
+    user_last_message = context.get("user_last_message")
+    summarize_history = context.get("summarize_history") or False
     
     excluded_fields, field_descriptions = (
         _get_field_metadata(state_type) if state_type else (set(), {})
@@ -278,9 +290,17 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
         "Extract and update state fields from the user's message. "
         "You can use tools if needed. Always provide a system_response field with your response to the user."
     )
+    
+    # Add summarization instruction if enabled
+    if summarize_history:
+        prompt_parts.append(
+            "\n\nIMPORTANT: You must update the 'summarized_chat_history' field with a concise summary of all messages "
+            "in the conversation (both received and sent). Include the key points, decisions, and important "
+            "information from the entire conversation history. This summary should be updated with each new message."
+        )
 
-    print(f"state: {current_state}\n\n")
-    print(f"--------------------------------\n\n prompt_parts: {prompt_parts}\n\n --------------------------------\n\n")
+    # print(f"state: {current_state}\n\n")
+    # print(f"--------------------------------\n\n prompt_parts: {prompt_parts}\n\n --------------------------------\n\n")
     
     return "\n".join(prompt_parts)
 
@@ -312,6 +332,7 @@ class StatefulAgent(Generic[T]):
         system_prompt: str | None = None,
         tools: Sequence[Any] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
+        summarize_history: bool = False,
     ):
         """
         Initialize StatefulAgent.
@@ -322,6 +343,8 @@ class StatefulAgent(Generic[T]):
             system_prompt: Custom system prompt that will be mixed with state context prompt
             tools: List of tools the agent can use
             checkpointer: Checkpoint saver for memory/persistence (e.g., InMemorySaver)
+            summarize_history: If True, the agent will summarize all received and sent messages 
+                into a 'summarized_chat_history' field in the state/output
         """
         StateType = self.__class__._state_type
         
@@ -333,9 +356,10 @@ class StatefulAgent(Generic[T]):
         
         self._state_type = StateType
         self._custom_prompt = system_prompt
+        self._summarize_history = summarize_history
         
         # Create response model with system_response by default
-        ResponseModel = response_format_type or self._create_response_model_with_system_response(StateType)
+        ResponseModel = response_format_type or self._create_response_model_with_system_response(StateType, summarize_history)
         
         # Build middleware list
         middleware = [stateful_agent_prompt]
@@ -344,7 +368,9 @@ class StatefulAgent(Generic[T]):
         agent_kwargs = {
             "model": model,
             "state_schema": StateType,
-            "context_schema": StateContext,
+            # ContextSchema is used by dynamic prompt middleware (stateful_agent_prompt)
+            # to access state, custom prompts, conversation history, etc. for prompt generation
+            "context_schema": ContextSchema,
             "response_format": ToolStrategy(ResponseModel),
             "middleware": middleware,
         }
@@ -358,24 +384,29 @@ class StatefulAgent(Generic[T]):
         self.agent = create_agent(**agent_kwargs)
     
     @staticmethod
-    def _create_response_model_with_system_response(StateType: type) -> type[BaseModel]:
+    def _create_response_model_with_system_response(StateType: type, summarize_history: bool = False) -> type[BaseModel]:
         """
         Create a BaseModel from AgentState subclass, including all state fields plus system_response.
         
         The system_response field holds the agent's response to the user's input.
+        If summarize_history is True, also includes summarized_chat_history field.
         """
         if not hasattr(StateType, '__annotations__'):
-            # If no annotations, create model with just system_response
-            namespace = {
-                '__annotations__': {
-                    'system_response': str
-                },
-                'system_response': Field(description="The agent's response to the user's input")
-            }
+            # If no annotations, create model with system_response and optionally summarized_chat_history
+            annotations = {'system_response': str}
+            defaults = {'system_response': Field(description="The agent's response to the user's input")}
+            
+            if summarize_history:
+                annotations['summarized_chat_history'] = str
+                defaults['summarized_chat_history'] = Field(
+                    description="A concise summary of all messages in the conversation (both received and sent), "
+                               "including key points, decisions, and important information"
+                )
+            
+            namespace = {'__annotations__': annotations, **defaults}
             return type(f"{StateType.__name__}Response", (BaseModel,), namespace)
         
         excluded_fields, _ = _get_field_metadata(StateType)
-        parent_annotations = _get_parent_annotations(StateType)
         annotations = getattr(StateType, '__annotations__', {})
         class_dict = getattr(StateType, '__dict__', {})
         
@@ -384,7 +415,7 @@ class StatefulAgent(Generic[T]):
         
         # Include all state fields (except messages and excluded ones)
         for name, ann in annotations.items():
-            if name == 'messages' or name in excluded_fields or name in parent_annotations:
+            if name == 'messages' or name in excluded_fields:
                 continue
             
             # Skip TypedDict-specific qualifiers
@@ -401,6 +432,14 @@ class StatefulAgent(Generic[T]):
         # Always add system_response field
         response_annotations['system_response'] = str
         field_defaults['system_response'] = Field(description="The agent's response to the user's input")
+        
+        # Add summarized_chat_history field if enabled
+        if summarize_history:
+            response_annotations['summarized_chat_history'] = str
+            field_defaults['summarized_chat_history'] = Field(
+                description="A concise summary of all messages in the conversation (both received and sent), "
+                           "including key points, decisions, and important information"
+            )
         
         namespace = {'__annotations__': response_annotations, **field_defaults}
         return type(f"{StateType.__name__}Response", (BaseModel,), namespace)
@@ -440,12 +479,16 @@ class StatefulAgent(Generic[T]):
             excluded_fields
         )
         
+        # Build context dict matching ContextSchema - this is passed to dynamic prompt
+        # middleware (stateful_agent_prompt) via request.runtime.context to generate
+        # prompts that include state, conversation history, and custom instructions
         context = {
             "state": validated_state,
             "state_type": self._state_type,
             "custom_prompt": self._custom_prompt,
             "system_response": previous_system_response,
             "user_last_message": user_last_message,
+            "summarize_history": self._summarize_history,
         }
         
         state: T = {
@@ -507,7 +550,9 @@ class StateHandlerAgent(Generic[T]):
         self.agent = create_agent(
             model=model,
             state_schema=StateType,
-            context_schema=StateContext,
+            # ContextSchema is used by dynamic prompt middleware (state_based_prompt)
+            # to access state and state_type for prompt generation
+            context_schema=ContextSchema,
             response_format=ToolStrategy(ResponseModel),
             middleware=[state_based_prompt],
         )
@@ -524,7 +569,6 @@ class StateHandlerAgent(Generic[T]):
             return type(f"{StateType.__name__}Response", (BaseModel,), {})
         
         excluded_fields, _ = _get_field_metadata(StateType)
-        parent_annotations = _get_parent_annotations(StateType)
         annotations = getattr(StateType, '__annotations__', {})
         class_dict = getattr(StateType, '__dict__', {})
         
@@ -532,7 +576,7 @@ class StateHandlerAgent(Generic[T]):
         field_defaults = {}
         
         for name, ann in annotations.items():
-            if name == 'messages' or name in excluded_fields or name in parent_annotations:
+            if name == 'messages' or name in excluded_fields:
                 continue
             
             # Skip TypedDict-specific qualifiers
@@ -569,6 +613,9 @@ class StateHandlerAgent(Generic[T]):
         context_state = context_state or {}
         actual_state = {k: v for k, v in context_state.items() if k != "state_type"}
         
+        # Build context dict matching ContextSchema - this is passed to dynamic prompt
+        # middleware (state_based_prompt) via request.runtime.context to generate
+        # prompts that include state and field descriptions
         context = {
             "state": actual_state,
             "state_type": self._state_type

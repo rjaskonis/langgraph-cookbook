@@ -13,7 +13,7 @@ def main():
         if user_message in ["quit", "exit"]:
             break
 
-        result = agent.invoke(user_message, context_state=state, thread_id="1")
+        result = agent.invoke(user_message, context_state=state, config={"configurable": {"thread_id": "1"}})
 
         print(f"\n\nresult: {result}\n")
 
