@@ -7,6 +7,7 @@ from langchain.agents.middleware import dynamic_prompt, ModelRequest
 from langchain.agents.structured_output import ToolStrategy
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langchain_core.runnables import RunnableConfig
 from typing import Any, TypeVar, Generic, Optional, TypedDict, get_args, get_origin, Annotated, Sequence, Literal
 
 T = TypeVar('T', bound=AgentState)
@@ -278,7 +279,8 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
         "You can use tools if needed. Always provide a system_response field with your response to the user."
     )
 
-    print(f"prompt_parts: {prompt_parts}\n\n")
+    print(f"state: {current_state}\n\n")
+    print(f"--------------------------------\n\n prompt_parts: {prompt_parts}\n\n --------------------------------\n\n")
     
     return "\n".join(prompt_parts)
 
@@ -408,7 +410,7 @@ class StatefulAgent(Generic[T]):
         input_message: str,
         role: str = "user",
         context_state: dict[str, Any] | None = None,
-        thread_id: str | None = None,
+        config: RunnableConfig | None = None,
     ) -> T:
         """
         Invoke the agent with an input message and optional context state.
@@ -417,7 +419,8 @@ class StatefulAgent(Generic[T]):
             input_message: The message content to process
             role: The role of the message sender (default: "user")
             context_state: Optional context state containing existing state values
-            thread_id: Optional thread ID for memory/checkpointing
+            config: Optional RunnableConfig containing configuration like thread_id.
+                Example: {"configurable": {"thread_id": "1"}}
         
         Returns:
             The updated agent state with structured response including system_response
@@ -449,12 +452,29 @@ class StatefulAgent(Generic[T]):
             "messages": [{"role": role, "content": input_message}]
         }
         
-        # Add thread_id if checkpointer is used
-        if thread_id:
-            config = {"configurable": {"thread_id": thread_id}}
+        if config:
             return self.agent.invoke(state, context=context, config=config)
         else:
             return self.agent.invoke(state, context=context)
+    
+    def get_state(
+        self,
+        config: RunnableConfig | None = None,
+    ) -> Any:
+        """
+        Get the current state from the agent's checkpointer.
+        
+        Args:
+            config: Optional RunnableConfig containing configuration like thread_id.
+                Example: {"configurable": {"thread_id": "1"}}
+        
+        Returns:
+            The current state from the checkpointer, or None if no state exists.
+        """
+        if config:
+            return self.agent.get_state(config)
+        else:
+            return self.agent.get_state()
 
 
 class StateHandlerAgent(Generic[T]):
@@ -553,8 +573,6 @@ class StateHandlerAgent(Generic[T]):
             "state": actual_state,
             "state_type": self._state_type
         }
-
-        print(f"actual_state: {actual_state}")
         
         state: T = {
             "messages": [{"role": role, "content": input_message}]
