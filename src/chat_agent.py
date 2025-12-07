@@ -5,7 +5,7 @@ def main():
     print("| Langgraph AI Chat |")
     print("="*21)
 
-    state = {}
+    state = { "user_name": "Renne" }
 
     while True:
         user_message = input("(You) >>> ")
@@ -15,7 +15,7 @@ def main():
 
         result = agent.invoke(user_message, context_state=state, config={"configurable": {"thread_id": "1"}})
 
-        print(f"\n\nresult: {result}\n")
+        # print(f"\n\nresult: {result}\n")
 
         # Update state with the response, including system_response and user_last_message for next turn
         state = result['structured_response'].model_dump()

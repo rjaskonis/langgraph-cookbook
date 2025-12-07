@@ -2,11 +2,9 @@
   "$schema": "https://langgra.ph/schema.json",
   "dependencies": ["."],
   "graphs": {
-    "agent": "agent_sample:agent",
-    "agent2": "task_workflow:app"
+    "task_agent": "./src/task_agent_test.py:agent"
   },
   "agents": {
-    "agent": "agent_sample:agent",
-    "agent2": "task_workflow:app"
+    "task_agent": "./src/task_agent_test.py:agent"
   }
 }

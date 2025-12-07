@@ -8,6 +8,7 @@ from langchain.agents.structured_output import ToolStrategy
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langchain_core.runnables import RunnableConfig
+from langchain_core.messages import AIMessage
 from typing import Any, TypeVar, Generic, Optional, TypedDict, get_args, get_origin, Annotated, Sequence, Literal
 
 T = TypeVar('T', bound=AgentState)
@@ -26,10 +27,10 @@ class ContextSchema(TypedDict):
     - `context_state`: Current context state values to include in prompt (validated against state schema)
     - `system_response`: Previous system response for conversation flow awareness
     - `user_last_message`: Last user message for conversation context
+    - `conversation_subject`: Subject or topic of the conversation
     
     **2. Configuration (setup once, stored in agent instance):**
     - `custom_prompt`: Custom system prompt to prepend to dynamic prompt
-    - `summarize_history`: Flag to enable chat history summarization
     
     **3. Metadata (internal, used for prompt generation):**
     - `context_type`: State type schema for field metadata extraction and validation
@@ -45,7 +46,7 @@ class ContextSchema(TypedDict):
     custom_prompt: Optional[str]  # Custom system prompt to prepend to dynamic prompt
     system_response: Optional[str]  # Previous system response for conversation context
     user_last_message: Optional[str]  # Last user message for conversation flow
-    summarize_history: Optional[bool]  # Flag to enable chat history summarization
+    conversation_subject: Optional[str]  # Subject or topic of the conversation
 
 
 def _get_field_metadata(state_type: type) -> tuple[set[str], dict[str, str]]:
@@ -242,7 +243,6 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     - Current state values as JSON
     - Field descriptions from the state schema
     - Instructions for using state context and generating responses
-    - Summarization instructions (if enabled)
     """
     # Access ContextSchema from runtime context (passed via create_agent's context_schema)
     context: ContextSchema = request.runtime.context
@@ -251,7 +251,7 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     context_type = context.get("context_type") or getattr(request.runtime, "state_schema", None)
     previous_system_response = context.get("system_response")
     user_last_message = context.get("user_last_message")
-    summarize_history = context.get("summarize_history") or False
+    conversation_subject = context.get("conversation_subject")
     
     excluded_fields, field_descriptions = (
         _get_field_metadata(context_type) if context_type else (set(), {})
@@ -265,8 +265,10 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     
     # Add conversation history context if available
     # This provides natural conversation flow awareness
-    if previous_system_response or user_last_message:
+    if previous_system_response or user_last_message or conversation_subject:
         conversation_context = []
+        if conversation_subject:
+            conversation_context.append(f"Conversation subject: \"{conversation_subject}\"")
         if user_last_message:
             conversation_context.append(f"User's last message: \"{user_last_message}\"")
         if previous_system_response:
@@ -299,21 +301,59 @@ def stateful_agent_prompt(request: ModelRequest) -> str:
     prompt_parts.append(
         "\n\nUse the current state as context to understand the situation and generate appropriate responses. "
         "Extract and update state fields from the user's message. "
-        "You can use tools if needed. Always provide a system_response field with your response to the user."
+        "You can use tools if needed. Always provide a system_response field with your response to the user. "
+        "If a conversation_subject field exists in the state context, extract or update it based on the conversation topic and details discussed."
     )
-    
-    # Add summarization instruction if enabled
-    if summarize_history:
-        prompt_parts.append(
-            "\n\nIMPORTANT: You must update the 'summarized_chat_history' field with a concise summary of all messages "
-            "in the conversation (both received and sent). Include the key points, decisions, and important "
-            "information from the entire conversation history. This summary should be updated with each new message."
-        )
 
     # print(f"state: {current_state}\n\n")
     # print(f"--------------------------------\n\n prompt_parts: {prompt_parts}\n\n --------------------------------\n\n")
     
     return "\n".join(prompt_parts)
+
+
+def _log_token_usage(result: dict[str, Any]) -> None:
+    """Extract and print total tokens consumed from the result in a nice format."""
+    if "messages" not in result:
+        return
+    
+    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    ai_messages = [msg for msg in result["messages"] if isinstance(msg, AIMessage)]
+    
+    for ai_msg in ai_messages:
+        # Try usage_metadata first (preferred)
+        if hasattr(ai_msg, 'usage_metadata') and ai_msg.usage_metadata:
+            tokens = ai_msg.usage_metadata.get('total_tokens', 0)
+            input_tokens = ai_msg.usage_metadata.get('input_tokens', 0)
+            output_tokens = ai_msg.usage_metadata.get('output_tokens', 0)
+            if tokens:
+                total_tokens += tokens
+                prompt_tokens += input_tokens
+                completion_tokens += output_tokens
+                continue
+        
+        # Fallback to response_metadata
+        if hasattr(ai_msg, 'response_metadata') and ai_msg.response_metadata:
+            token_usage = ai_msg.response_metadata.get('token_usage', {})
+            tokens = token_usage.get('total_tokens', 0)
+            prompt = token_usage.get('prompt_tokens', 0)
+            completion = token_usage.get('completion_tokens', 0)
+            if tokens:
+                total_tokens += tokens
+                prompt_tokens += prompt
+                completion_tokens += completion
+    
+    if total_tokens > 0:
+        print(f"\n{'='*50}")
+        print(f"Token Usage Summary")
+        print(f"{'='*50}")
+        print(f"  Total tokens:    {total_tokens:,}")
+        if prompt_tokens > 0:
+            print(f"  Prompt tokens:   {prompt_tokens:,}")
+        if completion_tokens > 0:
+            print(f"  Completion tokens: {completion_tokens:,}")
+        print(f"{'='*50}\n")
 
 
 class StatefulAgent(Generic[T]):
@@ -340,8 +380,7 @@ class StatefulAgent(Generic[T]):
         ```python
         agent = StatefulAgent[MyState](
             model="openai:gpt-4",
-            system_prompt="You are a helpful assistant",
-            summarize_history=True
+            system_prompt="You are a helpful assistant"
         )
         
         result = agent.invoke(
@@ -374,7 +413,7 @@ class StatefulAgent(Generic[T]):
         system_prompt: str | None = None,
         tools: Sequence[Any] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
-        summarize_history: bool = False,
+        log_usage: bool = False,
     ):
         """
         Initialize StatefulAgent.
@@ -385,8 +424,7 @@ class StatefulAgent(Generic[T]):
             system_prompt: Custom system prompt that will be mixed with state context prompt
             tools: List of tools the agent can use
             checkpointer: Checkpoint saver for memory/persistence (e.g., InMemorySaver)
-            summarize_history: If True, the agent will summarize all received and sent messages 
-                into a 'summarized_chat_history' field in the state/output
+            log_usage: If True, prints token usage information after each model invoke (default: False)
         """
         ContextType = self.__class__._context_type
         
@@ -398,10 +436,10 @@ class StatefulAgent(Generic[T]):
         
         self._context_type = ContextType
         self._custom_prompt = system_prompt
-        self._summarize_history = summarize_history
+        self._log_usage = log_usage
         
         # Create response model with system_response by default
-        ResponseModel = response_format_type or self._create_response_model_with_system_response(ContextType, summarize_history)
+        ResponseModel = response_format_type or self._create_response_model_with_system_response(ContextType)
         
         # Build middleware list
         middleware = [stateful_agent_prompt]
@@ -426,24 +464,23 @@ class StatefulAgent(Generic[T]):
         self.agent = create_agent(**agent_kwargs)
     
     @staticmethod
-    def _create_response_model_with_system_response(ContextType: type, summarize_history: bool = False) -> type[BaseModel]:
+    def _create_response_model_with_system_response(ContextType: type) -> type[BaseModel]:
         """
         Create a BaseModel from AgentState subclass, including all state fields plus system_response.
         
         The system_response field holds the agent's response to the user's input.
-        If summarize_history is True, also includes summarized_chat_history field.
+        The conversation_subject field holds the subject or topic of the conversation.
         """
         if not hasattr(ContextType, '__annotations__'):
-            # If no annotations, create model with system_response and optionally summarized_chat_history
-            annotations = {'system_response': str}
-            defaults = {'system_response': Field(description="The agent's response to the user's input")}
-            
-            if summarize_history:
-                annotations['summarized_chat_history'] = str
-                defaults['summarized_chat_history'] = Field(
-                    description="A concise summary of all messages in the conversation (both received and sent), "
-                               "including key points, decisions, and important information"
-                )
+            # If no annotations, create model with system_response and conversation_subject
+            annotations = {
+                'system_response': str,
+                'conversation_subject': str | None
+            }
+            defaults = {
+                'system_response': Field(description="The agent's response to the user's input"),
+                'conversation_subject': Field(default=None, description="The subject or topic of the conversation with details about the person, the situation or inquiry")
+            }
             
             namespace = {'__annotations__': annotations, **defaults}
             return type(f"{ContextType.__name__}Response", (BaseModel,), namespace)
@@ -475,12 +512,12 @@ class StatefulAgent(Generic[T]):
         response_annotations['system_response'] = str
         field_defaults['system_response'] = Field(description="The agent's response to the user's input")
         
-        # Add summarized_chat_history field if enabled
-        if summarize_history:
-            response_annotations['summarized_chat_history'] = str
-            field_defaults['summarized_chat_history'] = Field(
-                description="A concise summary of all messages in the conversation (both received and sent), "
-                           "including key points, decisions, and important information"
+        # Always add conversation_subject field (only if not already in state schema)
+        if 'conversation_subject' not in response_annotations:
+            response_annotations['conversation_subject'] = str | None
+            field_defaults['conversation_subject'] = Field(
+                default=None,
+                description="The subject or topic of the conversation with details about the person, the situation or inquiry"
             )
         
         namespace = {'__annotations__': response_annotations, **field_defaults}
@@ -498,7 +535,7 @@ class StatefulAgent(Generic[T]):
         
         Args:
             context_state: Optional context state containing existing state values and
-                conversation history fields (system_response, user_last_message)
+                conversation history fields (system_response, user_last_message, conversation_subject)
         
         Returns:
             ContextSchema dict matching the TypedDict structure
@@ -509,6 +546,7 @@ class StatefulAgent(Generic[T]):
         # These help the agent understand conversation flow
         previous_system_response = context_state.get("system_response")
         user_last_message = context_state.get("user_last_message")
+        conversation_subject = context_state.get("conversation_subject")
         
         # Validate and filter context_state to remove invalid values (e.g., invalid Literal values)
         excluded_fields, _ = _get_field_metadata(self._context_type) if self._context_type else (set(), {})
@@ -517,6 +555,12 @@ class StatefulAgent(Generic[T]):
             self._context_type,
             excluded_fields
         )
+        
+        # Ensure conversation_subject is included in proper_context_state if it exists
+        # This allows it to be shown in the prompt and included in the structured response output
+        # Include it even if it's not in the state schema, so the agent can extract/update it
+        if conversation_subject is not None:
+            proper_context_state['conversation_subject'] = conversation_subject
         
         # Build context dict matching ContextSchema - this is passed to dynamic prompt
         # middleware (stateful_agent_prompt) via request.runtime.context to generate
@@ -527,7 +571,7 @@ class StatefulAgent(Generic[T]):
             "custom_prompt": self._custom_prompt,
             "system_response": previous_system_response,
             "user_last_message": user_last_message,
-            "summarize_history": self._summarize_history,
+            "conversation_subject": conversation_subject,
         }
     
     def invoke(
@@ -548,6 +592,7 @@ class StatefulAgent(Generic[T]):
                 - State field values (validated against state schema)
                 - `system_response`: Previous system response for conversation flow
                 - `user_last_message`: Last user message for conversation context
+                - `conversation_subject`: Subject or topic of the conversation
             config: Optional RunnableConfig containing configuration like thread_id.
                 Example: {"configurable": {"thread_id": "1"}}
         
@@ -560,9 +605,14 @@ class StatefulAgent(Generic[T]):
         }
         
         if config:
-            return self.agent.invoke(state, context=context, config=config)
+            result = self.agent.invoke(state, context=context, config=config)
         else:
-            return self.agent.invoke(state, context=context)
+            result = self.agent.invoke(state, context=context)
+        
+        if self._log_usage:
+            _log_token_usage(result)
+        
+        return result
     
     def get_state(
         self,
@@ -616,7 +666,7 @@ class StateHandlerAgent(Generic[T]):
         _StateHandlerAgent.__name__ = f"{cls.__name__}[{item.__name__}]"
         return _StateHandlerAgent
 
-    def __init__(self, model: str = "openai:gpt-4.1-mini", response_format_type: BaseModel | None = None):
+    def __init__(self, model: str = "openai:gpt-4.1-mini", response_format_type: BaseModel | None = None, log_usage: bool = False):
         ContextType = self.__class__._context_type
 
         if ContextType is None:
@@ -626,6 +676,7 @@ class StateHandlerAgent(Generic[T]):
             )
 
         self._context_type = ContextType
+        self._log_usage = log_usage
         ResponseModel = response_format_type or self._create_response_model_from_state(ContextType)
 
         self.agent = create_agent(
@@ -702,7 +753,7 @@ class StateHandlerAgent(Generic[T]):
             "custom_prompt": None,
             "system_response": None,
             "user_last_message": None,
-            "summarize_history": None,
+            "conversation_subject": None,
         }
 
     def invoke(
@@ -727,4 +778,9 @@ class StateHandlerAgent(Generic[T]):
             "messages": [{"role": role, "content": input_message}]
         }
         
-        return self.agent.invoke(state, context=context)
+        result = self.agent.invoke(state, context=context)
+        
+        if self._log_usage:
+            _log_token_usage(result)
+        
+        return result

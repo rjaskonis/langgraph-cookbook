@@ -1,4 +1,4 @@
-from task_workflow.graph import app as workflow
+from task_workflow.main_graph import app as workflow
 
 def main():
     print("="*21)

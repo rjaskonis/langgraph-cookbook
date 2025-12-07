@@ -7,7 +7,6 @@ from pydantic import Field
 # Define your state
 class MyState(AgentState):
     user_name: Annotated[str, Field(description="The user's name")]
-    conversation_subject: Annotated[str, Field(description="The subject of the conversation")]
     current_task: Annotated[Literal["none", "send_email", "create_case"], Field(description="The current task the user is performing. Talking about problems should be handled as cases to be created")]
 
 # Create agent with custom prompt, tools, and memory
