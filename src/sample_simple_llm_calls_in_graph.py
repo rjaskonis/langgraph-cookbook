@@ -6,7 +6,7 @@ from langgraph.graph import START, END
 from pydantic import BaseModel, Field
 from typing import Annotated
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import SystemMessage, HumanMessage
 
 load_dotenv(override=True)
 
