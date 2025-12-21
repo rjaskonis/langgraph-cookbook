@@ -114,8 +114,8 @@ def call_llm(state):
 
 graph = StateGraph(dict[str, Any])
 
-graph.add_node("call_llm", call_llm)
-# graph.add_node("call_llm", call_llm_simpler) # works as well as the call_llm node but simpler
+# graph.add_node("call_llm", call_llm)
+graph.add_node("call_llm", call_llm_simpler) # works as well as the call_llm node but simpler
 
 graph.add_edge(START, "call_llm")
 graph.add_edge("call_llm", END)
