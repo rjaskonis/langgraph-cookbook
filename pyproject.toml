@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "langchain-google-vertexai>=3.1.1",
     "langchain[google-genai,groq,openai]>=1.0.8",
+    "langfuse>=3.11.2",
     "langgraph>=1.0.3",
     "langgraph-checkpoint-sqlite>=3.0.0",
     "langgraph-cli[inmem]>=0.4.7",
